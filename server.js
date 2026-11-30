@@ -109,7 +109,7 @@ function sanitizePastedHtml(raw) {
 // DATABASE SETUP
 // ======================
 
-let db, postsCollection, draftsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
+let db, postsCollection, draftsCollection, draftSnapshotsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
 const mongoClient = new MongoClient(config.mongodb.uri, {
     serverSelectionTimeoutMS: 5000,
     connectTimeoutMS: 5000
@@ -121,6 +121,7 @@ async function connectDatabase() {
         db = mongoClient.db('ksu-discussion');
         postsCollection = db.collection('posts');
         draftsCollection = db.collection('drafts');
+        draftSnapshotsCollection = db.collection('draftSnapshots');
         outcomesCollection = db.collection('outcomes');
         discussionLabelsCollection = db.collection('discussionLabels');
         discMappingsCollection = db.collection('discMappings');
@@ -131,6 +132,8 @@ async function connectDatabase() {
         await postsCollection.createIndex({ parentId: 1 });
         await postsCollection.createIndex({ authorEmail: 1 });
         await draftsCollection.createIndex({ userEmail: 1, resourceLinkId: 1 }, { unique: true });
+        await draftSnapshotsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, savedAtMs: -1 });
+        await draftSnapshotsCollection.createIndex({ contextTitle: 1, disc: 1, authorId: 1, savedAtMs: -1 });
         await outcomesCollection.createIndex({ userId: 1, resourceLinkId: 1 }, { unique: true });
         await discussionLabelsCollection.createIndex({ resourceLinkId: 1 }, { unique: true });
         await discMappingsCollection.createIndex({ resourceLinkId: 1 }, { unique: true });
@@ -144,6 +147,7 @@ async function connectDatabase() {
         log.warn('⚠️  MongoDB connection failed, using in-memory storage:', error.message);
         global.inMemoryPosts = [];
         global.inMemoryDrafts = {};
+        global.inMemoryDraftSnapshots = [];
     }
 }
 
@@ -942,6 +946,25 @@ app.post('/api/posts', requireAuth, apiLimiter, async (req, res) => {
             global.inMemoryPosts.push(post);
         }
 
+        // Preserve the submitted text as a terminal draft-version snapshot.
+        // This links the ordinary autosave chain to the exact submitted artifact
+        // without depending on the client's subsequent draft-clear request.
+        try {
+            await recordDraftSnapshot({
+                user: req.session.user,
+                draft: {
+                    text: post.text,
+                    scratchPad: '',
+                    pasted: safePasted,
+                    snapshotMeta: safeAnalytics
+                },
+                source: 'submission',
+                force: true
+            });
+        } catch (snapshotError) {
+            log.error('Submission snapshot error:', snapshotError);
+        }
+
         log.info(`Post from ${req.session.user.name} (${compositeRisk} risk, score ${compositeScore})`);
 
         // Return sanitized version to student
@@ -953,18 +976,146 @@ app.post('/api/posts', requireAuth, apiLimiter, async (req, res) => {
     }
 });
 
+
+// ======================
+// DRAFT SNAPSHOTS
+// ======================
+
+const SNAPSHOT_MIN_INTERVAL_MS = 90 * 1000;
+const SNAPSHOT_SIGNIFICANT_DELTA_CHARS = 250;
+const SNAPSHOT_MAX_BYTES_PER_USER = 1.5 * 1024 * 1024;
+const SNAPSHOT_SOURCES = new Set(['manual', 'autosave', 'beacon', 'submission', 'post-clear']);
+
+function snapshotContentHash(text, scratchPad, pasted) {
+    return crypto.createHash('sha256')
+        .update([text, scratchPad, pasted].join('\u0000'))
+        .digest('hex');
+}
+
+function plainTextLength(html) {
+    return (html || '').replace(/<[^>]*>/g, '').trim().length;
+}
+
+function finiteClientNumber(value, max = 10000000) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return undefined;
+    return Math.max(0, Math.min(max, Math.round(n)));
+}
+
+function buildSnapshotClientMeta(raw) {
+    if (!raw || typeof raw !== 'object') return {};
+    const fields = [
+        'totalKeystrokes', 'backspaceCount', 'deleteCount', 'pasteAttempts',
+        'rapidBurstCount', 'longPauseCount', 'suspicionScore', 'sessionElapsedSeconds'
+    ];
+    const meta = {};
+    for (const field of fields) {
+        const value = finiteClientNumber(raw[field]);
+        if (value !== undefined) meta[field] = value;
+    }
+    return meta;
+}
+
+async function findLatestDraftSnapshot(user) {
+    const query = { userEmail: user.email, resourceLinkId: user.resourceLinkId, disc: user.disc || null };
+    if (draftSnapshotsCollection) {
+        return draftSnapshotsCollection.findOne(query, { sort: { savedAtMs: -1 } });
+    }
+    return (global.inMemoryDraftSnapshots || [])
+        .filter(s => s.userEmail === user.email && s.resourceLinkId === user.resourceLinkId && (s.disc || null) === (user.disc || null))
+        .sort((a, b) => b.savedAtMs - a.savedAtMs)[0] || null;
+}
+
+async function recordDraftSnapshot({ user, draft, source, force = false }) {
+    // Versioned forensic storage is exam-specific. Discussion deployments keep
+    // only the recoverable latest draft, avoiding unnecessary growth of the
+    // shared Mongo database.
+    if (!EXAM_MODE) {
+        return { recorded: false, reason: 'exam-mode-disabled' };
+    }
+
+    const text = typeof draft.text === 'string' ? draft.text.substring(0, 50000) : '';
+    const scratchPad = typeof draft.scratchPad === 'string' ? draft.scratchPad : '';
+    const pasted = typeof draft.pasted === 'string' ? draft.pasted : '';
+    const cleanSource = SNAPSHOT_SOURCES.has(source) ? source : 'autosave';
+
+    // Empty post-submit draft clears are lifecycle events for recovery, not
+    // useful authorship versions. Never allocate forensic storage for them.
+    if (!text.trim() && !plainTextLength(scratchPad) && !plainTextLength(pasted)) {
+        return { recorded: false, reason: 'empty' };
+    }
+
+    const nowMs = Date.now();
+    const latest = await findLatestDraftSnapshot(user);
+    const contentHash = snapshotContentHash(text, scratchPad, pasted);
+
+    if (latest && latest.contentHash === contentHash && cleanSource !== 'submission') {
+        return { recorded: false, reason: 'duplicate' };
+    }
+
+    // Full snapshots are simple to audit but expensive to store. Collapse very
+    // small frequent edits; the next eligible autosave will capture them. Large
+    // changes, manual saves, beacons, and submissions are retained immediately.
+    const charCount = text.length;
+    const charDelta = latest ? Math.abs(charCount - (latest.charCount || 0)) : charCount;
+    const elapsed = latest ? nowMs - (latest.savedAtMs || 0) : Infinity;
+    const immediateSource = cleanSource === 'manual' || cleanSource === 'beacon' || cleanSource === 'submission';
+    if (!force && latest && !immediateSource && elapsed < SNAPSHOT_MIN_INTERVAL_MS && charDelta < SNAPSHOT_SIGNIFICANT_DELTA_CHARS) {
+        return { recorded: false, reason: 'throttled' };
+    }
+
+    const incomingBytes = Buffer.byteLength(text, 'utf8') + Buffer.byteLength(scratchPad, 'utf8') + Buffer.byteLength(pasted, 'utf8');
+    const priorBytes = (latest && latest.cumulativeBytes) || 0;
+    if (cleanSource !== 'submission' && priorBytes + incomingBytes > SNAPSHOT_MAX_BYTES_PER_USER) {
+        return { recorded: false, reason: 'storage-cap' };
+    }
+
+    const snapshot = {
+        userEmail: user.email,
+        authorId: user.id,
+        authorName: user.name,
+        contextId: user.contextId,
+        contextTitle: user.contextTitle,
+        resourceLinkId: user.resourceLinkId,
+        resourceLinkTitle: user.resourceLinkTitle,
+        disc: user.disc || null,
+        text,
+        scratchPad,
+        pasted,
+        wordCount: text.trim() ? text.trim().split(/\s+/).length : 0,
+        charCount,
+        contentHash,
+        snapshotBytes: incomingBytes,
+        cumulativeBytes: priorBytes + incomingBytes,
+        sequence: ((latest && latest.sequence) || 0) + 1,
+        source: cleanSource,
+        clientMeta: buildSnapshotClientMeta(draft.snapshotMeta || draft.typingAnalytics),
+        savedAt: new Date(nowMs).toISOString(),
+        savedAtMs: nowMs
+    };
+
+    if (draftSnapshotsCollection) {
+        await draftSnapshotsCollection.insertOne(snapshot);
+    } else {
+        global.inMemoryDraftSnapshots.push(snapshot);
+    }
+
+    return { recorded: true, sequence: snapshot.sequence, savedAt: snapshot.savedAt };
+}
+
 // ======================
 // API: Drafts
 // ======================
 
 app.post('/api/save-draft', requireAuth, apiLimiter, async (req, res) => {
     try {
-        const { text, scratchPad, pasted } = req.body;
+        const { text, scratchPad, pasted, snapshotMeta, snapshotSource } = req.body;
 
         const draft = {
             userEmail: req.session.user.email,
             contextId: req.session.user.contextId,
             resourceLinkId: req.session.user.resourceLinkId,
+            disc: req.session.user.disc || null,
             text: typeof text === 'string' ? text.substring(0, 50000) : '',
             scratchPad: safeTruncateHtml(sanitizePastedHtml(scratchPad), PASTED_MAX_LEN),
             pasted: safeTruncateHtml(sanitizePastedHtml(pasted), PASTED_MAX_LEN),
@@ -982,7 +1133,21 @@ app.post('/api/save-draft', requireAuth, apiLimiter, async (req, res) => {
             global.inMemoryDrafts[key] = draft;
         }
 
-        res.json({ success: true, savedAt: draft.savedAt });
+        let snapshot = { recorded: false, reason: 'not attempted' };
+        try {
+            snapshot = await recordDraftSnapshot({
+                user: req.session.user,
+                draft: { ...draft, snapshotMeta },
+                source: snapshotSource || 'autosave'
+            });
+        } catch (snapshotError) {
+            // Draft recovery should remain available even if forensic snapshot
+            // storage fails. Log the failure and return the draft save normally.
+            log.error('Draft snapshot error:', snapshotError);
+            snapshot = { recorded: false, reason: 'error' };
+        }
+
+        res.json({ success: true, savedAt: draft.savedAt, snapshot });
     } catch (error) {
         log.error('Save draft error:', error);
         res.status(500).json({ error: 'Failed to save draft' });
@@ -1302,6 +1467,65 @@ app.post('/api/instructor/set-instructions', requireInstructor, async (req, res)
     } catch (error) {
         log.error('Error setting instructions:', error);
         res.status(500).json({ error: 'Failed to save instructions' });
+    }
+});
+
+
+// Instructor-only forensic access to versioned draft snapshots. By default
+// this returns compact metadata; pass includeText=true when a full snapshot
+// body is needed for authorship review. Results are always scoped to the
+// instructor's course contextTitle.
+app.get('/api/instructor/draft-snapshots', requireInstructor, async (req, res) => {
+    try {
+        const { authorEmail, authorId, resourceLinkId, disc, includeText } = req.query;
+        if (!authorEmail && !authorId) {
+            return res.status(400).json({ error: 'authorEmail or authorId is required' });
+        }
+
+        const query = { contextTitle: req.session.user.contextTitle };
+        if (authorEmail) query.userEmail = authorEmail;
+        if (authorId) query.authorId = authorId;
+        if (resourceLinkId) query.resourceLinkId = resourceLinkId;
+        const effectiveDisc = disc || req.session.user.disc;
+        if (effectiveDisc) query.disc = effectiveDisc;
+
+        const limit = Math.max(1, Math.min(parseInt(req.query.limit || '500', 10) || 500, 1000));
+        let snapshots;
+        if (draftSnapshotsCollection) {
+            snapshots = await draftSnapshotsCollection
+                .find(query)
+                .sort({ savedAtMs: 1 })
+                .limit(limit)
+                .toArray();
+        } else {
+            snapshots = (global.inMemoryDraftSnapshots || [])
+                .filter(s => Object.entries(query).every(([key, value]) => s[key] === value))
+                .sort((a, b) => a.savedAtMs - b.savedAtMs)
+                .slice(0, limit);
+        }
+
+        const includeBodies = includeText === 'true' || includeText === '1';
+        const results = snapshots.map((snapshot) => {
+            const out = { ...snapshot };
+            delete out._id;
+            if (!includeBodies) {
+                out.textPreview = (out.text || '').slice(0, 180);
+                delete out.text;
+                delete out.scratchPad;
+                delete out.pasted;
+            }
+            return out;
+        });
+
+        res.json({
+            count: results.length,
+            limit,
+            includeText: includeBodies,
+            snapshots: results
+        });
+    } catch (error) {
+        log.error('Draft snapshot lookup error:', error);
+        res.status(500).json({ error: 'Failed to load draft snapshots' });
     }
 });
 

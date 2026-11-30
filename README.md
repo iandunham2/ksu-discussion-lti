@@ -1,6 +1,6 @@
 # AI-Monitored Discussion Tool
 
-An LTI 1.1 discussion board for D2L Brightspace. Student posts are analyzed by the **Sapling AI detector** and monitored with real-time typing analytics to help instructors spot potentially AI-generated submissions.
+An LTI 1.1 discussion board for D2L Brightspace. Student posts are analyzed by an AI detector (**Pangram preferred**, Sapling fallback) and monitored with real-time typing analytics to help instructors spot potentially AI-generated submissions.
 
 ## Features
 
@@ -15,7 +15,7 @@ An LTI 1.1 discussion board for D2L Brightspace. Student posts are analyzed by t
 ### For Instructors
 - 📊 Dashboard with all posts in the course
 - 🎯 Dual-layer detection:
-  - **Sapling AI Detection**: content-based AI probability
+  - **AI Detection**: content-based AI probability (Pangram preferred, Sapling fallback)
   - **Typing Pattern Analysis**: behavioral keystroke analytics
 - 🚨 Risk scoring (High / Medium / Low)
 - 📈 Detailed metrics per post:
@@ -36,7 +36,7 @@ An LTI 1.1 discussion board for D2L Brightspace. Student posts are analyzed by t
 - **Backend**: Node.js with Express
 - **Database**: MongoDB
 - **LTI Launch**: LTI 1.1 (OAuth 1.0a signature validation via `ims-lti`)
-- **AI Detection**: Sapling API
+- **AI Detection**: Pangram API preferred, Sapling API fallback
 - **Session Management**: Express-session with MongoDB store
 
 ## Quick Start (Development)
@@ -63,7 +63,8 @@ The same package can run as an **isolated, AI-monitored exam tool** by launching
 - Students can make **one submission** per exam; subsequent top-level posts are rejected.
 - **Replies are disabled**; the tool behaves as a single-submission essay workspace.
 - Students see **only their own submission**; other students' responses are hidden.
-- Paste protection, typing analytics, Sapling AI detection, and instructor grade passback all work the same way.
+- Paste protection, typing analytics, AI detection, and instructor grade passback all work the same way.
+- Exam deployments retain bounded, versioned draft snapshots so instructors can review the writing process and recover unsubmitted work. Snapshots are exam-only, deduplicated, throttled, and capped per student to control storage growth.
 - To run a dedicated exam deployment alongside the discussion deployment, use `exam-server.js` (or the `ksu-exam-lti` package in `windsurf-discussion-merge`).
 
 ```bash
@@ -198,8 +199,8 @@ LTI_FRAME_ANCESTORS=https://kennesaw.view.usg.edu,https://*.view.usg.edu
 1. Student clicks the LTI link in a D2L module.
 2. D2L launches the student into the tool via an LTI 1.1 POST, passing name, email, role, and course context.
 3. Student writes a post in the composer; every keystroke is timestamped.
-4. On submit, the text is sent to the Sapling AI detector (if the post is long enough).
-5. Keystroke timing, paste attempts, focus/refocus behavior, and the Sapling score are combined into a composite risk score.
+4. On submit, the text is sent to the configured AI detector (if the post is long enough).
+5. Keystroke timing, paste attempts, focus/refocus behavior, and the AI-detection score are combined into a composite risk score.
 6. The post is stored in MongoDB and the student sees the updated thread.
 
 ### Instructor Workflow
@@ -214,7 +215,7 @@ LTI_FRAME_ANCESTORS=https://kennesaw.view.usg.edu,https://*.view.usg.edu
 
 ### Risk Scoring
 
-- **High Risk**: Both Sapling AI detection and typing patterns indicate AI use.
+- **High Risk**: Both AI detection and typing patterns indicate AI use.
 - **Medium Risk**: One indicator is suspicious.
 - **Low Risk**: Both indicators suggest human authorship.
 
@@ -249,6 +250,24 @@ LTI_FRAME_ANCESTORS=https://kennesaw.view.usg.edu,https://*.view.usg.edu
 - `POST /api/instructor/grade` — Send a score and feedback to the D2L gradebook (instructor only)
 - `POST /api/instructor/discussion-label` — Rename a discussion link and/or update its instructions (instructor only)
 - `POST /api/instructor/set-instructions` — Pre-populate instructions before any posts exist (instructor only)
+- `GET /api/instructor/draft-snapshots?authorEmail=...&disc=...` — Get versioned exam draft snapshots for one student (instructor only). Returns metadata and text previews by default; add `includeText=true` for full snapshot bodies.
+
+
+### Exam draft-snapshot API
+
+Exam deployments store append-only draft versions in the `draftSnapshots` collection. Each save is deduplicated by content hash, small rapid autosaves are collapsed, and storage is capped per student per exam. A terminal `submission` snapshot is written server-side when the exam is submitted, so the final artifact does not depend on a subsequent client request.
+
+Instructor API examples:
+
+```bash
+# Metadata and previews only
+GET /api/instructor/draft-snapshots?authorEmail=student%40kennesaw.edu&disc=4424-final
+
+# Full text for authorship review
+GET /api/instructor/draft-snapshots?authorEmail=student%40kennesaw.edu&disc=4424-final&includeText=true
+```
+
+Each snapshot includes `sequence`, `source` (`manual`, `autosave`, `beacon`, or `submission`), server timestamp, word/character counts, content hash, and bounded client-reported keystroke summary fields. Treat client-reported metadata as corroborating evidence rather than proof.
 
 ### Other Endpoints
 

@@ -320,7 +320,7 @@ class DiscussionBoard {
             fetch('/api/save-draft', {
                 method: 'POST',
                 headers: this.apiHeaders(),
-                body: JSON.stringify({ text: '', scratchPad: '', pasted: '' })
+                body: JSON.stringify({ text: '', scratchPad: '', pasted: '', snapshotSource: 'post-clear' })
             }).catch(() => {});
             this.cancelReply();
             this.resetAnalytics();
@@ -932,12 +932,23 @@ class DiscussionBoard {
     // DRAFTS
     // ======================
 
-    draftContent() {
+    draftContent(snapshotSource = 'autosave') {
         const scratchPad = document.getElementById('scratch-pad');
+        const analytics = this.typingAnalytics || {};
         return {
             text: this.editor.textContent || '',
             scratchPad: scratchPad ? scratchPad.innerHTML : '',
-            pasted: this.pasteField ? this.pasteField.innerHTML : ''
+            pasted: this.pasteField ? this.pasteField.innerHTML : '',
+            snapshotSource,
+            snapshotMeta: {
+                totalKeystrokes: this.keystrokeCounter || 0,
+                backspaceCount: analytics.backspaceCount || 0,
+                deleteCount: analytics.deleteCount || 0,
+                pasteAttempts: this.pasteAttempts || 0,
+                rapidBurstCount: Array.isArray(analytics.rapidBursts) ? analytics.rapidBursts.length : 0,
+                longPauseCount: Array.isArray(analytics.longPauses) ? analytics.longPauses.length : 0,
+                sessionElapsedSeconds: Math.round((Date.now() - this.sessionStartMs) / 1000)
+            }
         };
     }
 
@@ -955,7 +966,7 @@ class DiscussionBoard {
             const res = await fetch('/api/save-draft', {
                 method: 'POST',
                 headers: this.apiHeaders(),
-                body: JSON.stringify(draft)
+                body: JSON.stringify({ ...draft, snapshotSource: isAuto ? 'autosave' : 'manual' })
             });
             if (!res.ok) throw Object.assign(new Error('save failed'), { status: res.status });
             this.draftDirty = false;
@@ -990,7 +1001,7 @@ class DiscussionBoard {
         // cookie-session users — still better than losing the work.
         if (!this.draftDirty || !this.userInfo) return;
         try {
-            const blob = new Blob([JSON.stringify(this.draftContent())], { type: 'application/json' });
+            const blob = new Blob([JSON.stringify(this.draftContent('beacon'))], { type: 'application/json' });
             if (navigator.sendBeacon('/api/save-draft', blob)) this.draftDirty = false;
         } catch (e) { /* best effort */ }
     }
