@@ -20,6 +20,10 @@ const {
     resolveDisc,
     discFromTitle,
     getInstructions,
+    getPromptVariant,
+    renderInstructionVariant,
+    INSTRUCTIONS,
+    INSTRUCTION_VARIANTS,
     getInitialPostDue,
     getDiscOptions,
     EXAM_MODE,
@@ -109,7 +113,7 @@ function sanitizePastedHtml(raw) {
 // DATABASE SETUP
 // ======================
 
-let db, postsCollection, draftsCollection, draftSnapshotsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
+let db, postsCollection, draftsCollection, draftSnapshotsCollection, telemetryBatchesCollection, telemetrySessionsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
 const mongoClient = new MongoClient(config.mongodb.uri, {
     serverSelectionTimeoutMS: 5000,
     connectTimeoutMS: 5000
@@ -122,6 +126,8 @@ async function connectDatabase() {
         postsCollection = db.collection('posts');
         draftsCollection = db.collection('drafts');
         draftSnapshotsCollection = db.collection('draftSnapshots');
+        telemetryBatchesCollection = db.collection('telemetryBatches');
+        telemetrySessionsCollection = db.collection('telemetrySessions');
         outcomesCollection = db.collection('outcomes');
         discussionLabelsCollection = db.collection('discussionLabels');
         discMappingsCollection = db.collection('discMappings');
@@ -134,6 +140,8 @@ async function connectDatabase() {
         await draftsCollection.createIndex({ userEmail: 1, resourceLinkId: 1 }, { unique: true });
         await draftSnapshotsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, savedAtMs: -1 });
         await draftSnapshotsCollection.createIndex({ contextTitle: 1, disc: 1, authorId: 1, savedAtMs: -1 });
+        await telemetryBatchesCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, clientSessionId: 1, firstSeq: 1 });
+        await telemetrySessionsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, clientSessionId: 1 }, { unique: true });
         await outcomesCollection.createIndex({ userId: 1, resourceLinkId: 1 }, { unique: true });
         await discussionLabelsCollection.createIndex({ resourceLinkId: 1 }, { unique: true });
         await discMappingsCollection.createIndex({ resourceLinkId: 1 }, { unique: true });
@@ -148,6 +156,8 @@ async function connectDatabase() {
         global.inMemoryPosts = [];
         global.inMemoryDrafts = {};
         global.inMemoryDraftSnapshots = [];
+        global.inMemoryTelemetryBatches = [];
+        global.inMemoryTelemetrySessions = [];
     }
 }
 
@@ -697,7 +707,7 @@ app.get('/api/user', requireAuth, async (req, res) => {
     const discKey = req.session.user.disc;
 
     // Use configured instructions if available for this disc key
-    instructions = getInstructions(discKey);
+    instructions = getInstructions(discKey, req.session.user);
 
     // Fallback to DB for other courses or if no configured instructions
     if (!instructions && discussionLabelsCollection && req.session.user.resourceLinkId) {
@@ -715,7 +725,8 @@ app.get('/api/user', requireAuth, async (req, res) => {
         disc: req.session.user.disc || null,
         instructions,
         initialPostDue: getInitialPostDue(discKey, req.session.user.id),
-        examMode: EXAM_MODE
+        examMode: EXAM_MODE,
+        promptVariant: getPromptVariant(discKey, req.session.user)?.id || null
     });
 });
 
@@ -936,6 +947,7 @@ app.post('/api/posts', requireAuth, apiLimiter, async (req, res) => {
             aiResults,
             typingAnalytics: safeAnalytics,
             sessionTimeline: Array.isArray(sessionTimeline) ? sessionTimeline : [],
+            promptVariant: getPromptVariant(req.session.user.disc, req.session.user)?.id || null,
             compositeScore,
             compositeRisk
         };
@@ -1102,6 +1114,212 @@ async function recordDraftSnapshot({ user, draft, source, force = false }) {
 
     return { recorded: true, sequence: snapshot.sequence, savedAt: snapshot.savedAt };
 }
+
+
+// ======================
+// STREAMED TELEMETRY
+// ======================
+
+const TELEMETRY_BATCH_MAX_EVENTS = 50;
+const TELEMETRY_MAX_EVENTS_PER_EXAM = 15000;
+const TELEMETRY_TYPES = new Set([
+    'session_started', 'input', 'paste_blocked', 'dom_injection',
+    'window_blur', 'window_focus', 'suspicious_refocus', 'wpm_sample',
+    'wpm_spike', 'submit_attempt', 'submitted', 'session_ended', 'undo', 'redo', 'pasted_image', 'draft_restored'
+]);
+
+function cleanTelemetryString(value, max = 80) {
+    return typeof value === 'string' ? value.slice(0, max) : undefined;
+}
+
+function cleanTelemetryNumber(value, min, max) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return undefined;
+    return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeTelemetryEvent(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const type = cleanTelemetryString(raw.type, 40);
+    if (!type || !TELEMETRY_TYPES.has(type)) return null;
+    const seq = cleanTelemetryNumber(raw.seq, 1, 1000000);
+    const clientTimestamp = cleanTelemetryNumber(raw.clientTimestamp, 0, 4102444800000);
+    if (!seq || !clientTimestamp) return null;
+
+    const event = { seq, type, clientTimestamp };
+    for (const [field, min, max] of [
+        ['elapsedSeconds', 0, 86400],
+        ['textLength', 0, 50000],
+        ['delta', -50000, 50000],
+        ['dataLength', 0, 50000],
+        ['recentKeystrokes', 0, 5000],
+        ['growth', -50000, 50000],
+        ['wordCount', 0, 10000],
+        ['overallWpm', 0, 1000],
+        ['incrementalWpm', -1000, 1000]
+    ]) {
+        const value = cleanTelemetryNumber(raw[field], min, max);
+        if (value !== undefined) event[field] = value;
+    }
+    for (const field of ['inputType', 'source']) {
+        const value = cleanTelemetryString(raw[field], 60);
+        if (value) event[field] = value;
+    }
+    return event;
+}
+
+function telemetryIdentity(user, clientSessionId) {
+    return {
+        userEmail: user.email,
+        authorId: user.id,
+        authorName: user.name,
+        contextId: user.contextId,
+        contextTitle: user.contextTitle,
+        resourceLinkId: user.resourceLinkId,
+        resourceLinkTitle: user.resourceLinkTitle,
+        disc: user.disc || null,
+        clientSessionId
+    };
+}
+
+async function telemetryEventCountForUser(user) {
+    const query = { userEmail: user.email, resourceLinkId: user.resourceLinkId, disc: user.disc || null };
+    if (telemetrySessionsCollection) {
+        const rows = await telemetrySessionsCollection.find(query).project({ eventCount: 1 }).toArray();
+        return rows.reduce((sum, row) => sum + (row.eventCount || 0), 0);
+    }
+    return (global.inMemoryTelemetrySessions || [])
+        .filter(row => row.userEmail === user.email && row.resourceLinkId === user.resourceLinkId && (row.disc || null) === (user.disc || null))
+        .reduce((sum, row) => sum + (row.eventCount || 0), 0);
+}
+
+async function findTelemetrySession(identity) {
+    const query = {
+        userEmail: identity.userEmail,
+        resourceLinkId: identity.resourceLinkId,
+        disc: identity.disc,
+        clientSessionId: identity.clientSessionId
+    };
+    if (telemetrySessionsCollection) return telemetrySessionsCollection.findOne(query);
+    return (global.inMemoryTelemetrySessions || []).find(row =>
+        row.userEmail === identity.userEmail &&
+        row.resourceLinkId === identity.resourceLinkId &&
+        row.disc === identity.disc &&
+        row.clientSessionId === identity.clientSessionId
+    ) || null;
+}
+
+async function upsertTelemetrySession(identity, session) {
+    const query = {
+        userEmail: identity.userEmail,
+        resourceLinkId: identity.resourceLinkId,
+        disc: identity.disc,
+        clientSessionId: identity.clientSessionId
+    };
+    if (telemetrySessionsCollection) {
+        const cleanSession = { ...session };
+        delete cleanSession._id;
+        await telemetrySessionsCollection.updateOne(query, { $set: cleanSession }, { upsert: true });
+    } else {
+        global.inMemoryTelemetrySessions = (global.inMemoryTelemetrySessions || []).filter(row => !(
+            row.userEmail === identity.userEmail &&
+            row.resourceLinkId === identity.resourceLinkId &&
+            row.disc === identity.disc &&
+            row.clientSessionId === identity.clientSessionId
+        ));
+        global.inMemoryTelemetrySessions.push(session);
+    }
+}
+
+function mergeTelemetrySession(existing, identity, events, receivedAtMs, flags) {
+    const session = { ...(existing || {}), ...identity };
+    const firstSeq = events[0].seq;
+    const lastSeq = events[events.length - 1].seq;
+    const expectedSeq = existing?.lastSeq ? existing.lastSeq + 1 : firstSeq;
+    if (existing && firstSeq !== expectedSeq) {
+        flags.push(firstSeq > expectedSeq ? 'sequence_gap' : 'sequence_overlap');
+    }
+
+    session.firstReceivedAt = session.firstReceivedAt || new Date(receivedAtMs).toISOString();
+    session.firstReceivedAtMs = session.firstReceivedAtMs || receivedAtMs;
+    session.lastReceivedAt = new Date(receivedAtMs).toISOString();
+    session.lastReceivedAtMs = receivedAtMs;
+    session.firstSeq = session.firstSeq || firstSeq;
+    session.lastSeq = Math.max(session.lastSeq || 0, lastSeq);
+    session.eventCount = (session.eventCount || 0) + events.length;
+    session.batchCount = (session.batchCount || 0) + 1;
+    session.sequenceGapCount = (session.sequenceGapCount || 0) + flags.filter(f => f === 'sequence_gap').length;
+    session.sequenceOverlapCount = (session.sequenceOverlapCount || 0) + flags.filter(f => f === 'sequence_overlap').length;
+    session.typeCounts = { ...(session.typeCounts || {}) };
+    for (const event of events) {
+        session.typeCounts[event.type] = (session.typeCounts[event.type] || 0) + 1;
+    }
+    session.firstClientTimestamp = session.firstClientTimestamp || events[0].clientTimestamp;
+    session.lastClientTimestamp = events[events.length - 1].clientTimestamp;
+    session.lastTextLength = events[events.length - 1].textLength ?? session.lastTextLength ?? 0;
+    session.maxTextLength = Math.max(session.maxTextLength || 0, ...events.map(e => e.textLength || 0));
+    session.largeInsertionCount = (session.largeInsertionCount || 0) + events.filter(e =>
+        e.type === 'dom_injection' || (e.type === 'input' && (e.delta || 0) > 20)
+    ).length;
+    session.pasteBlockedCount = (session.pasteBlockedCount || 0) + events.filter(e => e.type === 'paste_blocked').length;
+    session.validationFlags = Array.from(new Set([...(session.validationFlags || []), ...flags])).slice(0, 30);
+    return session;
+}
+
+app.post('/api/telemetry/events', requireAuth, apiLimiter, async (req, res) => {
+    try {
+        if (!EXAM_MODE) return res.status(404).json({ error: 'Telemetry is enabled only on exam deployments' });
+        const { clientSessionId, batchSeq, events: rawEvents } = req.body || {};
+        const cleanSessionId = cleanTelemetryString(clientSessionId, 90);
+        if (!cleanSessionId || !/^[A-Za-z0-9_-]{8,90}$/.test(cleanSessionId)) {
+            return res.status(400).json({ error: 'valid clientSessionId is required' });
+        }
+        if (!Array.isArray(rawEvents) || !rawEvents.length || rawEvents.length > TELEMETRY_BATCH_MAX_EVENTS) {
+            return res.status(400).json({ error: `events must contain 1-${TELEMETRY_BATCH_MAX_EVENTS} entries` });
+        }
+
+        const events = rawEvents.map(sanitizeTelemetryEvent);
+        if (events.some(e => !e)) return res.status(400).json({ error: 'invalid telemetry event' });
+        for (let i = 1; i < events.length; i++) {
+            if (events[i].seq <= events[i - 1].seq) {
+                return res.status(400).json({ error: 'event seq values must increase within a batch' });
+            }
+        }
+
+        const priorCount = await telemetryEventCountForUser(req.session.user);
+        if (priorCount >= TELEMETRY_MAX_EVENTS_PER_EXAM) {
+            return res.status(429).json({ error: 'telemetry storage limit reached' });
+        }
+
+        const nowMs = Date.now();
+        const flags = [];
+        const futureCount = events.filter(e => e.clientTimestamp > nowMs + 5 * 60 * 1000).length;
+        if (futureCount) flags.push('future_client_timestamp');
+        const identity = telemetryIdentity(req.session.user, cleanSessionId);
+        const existing = await findTelemetrySession(identity);
+        const session = mergeTelemetrySession(existing, identity, events, nowMs, flags);
+        const batch = {
+            ...identity,
+            batchSeq: cleanTelemetryNumber(batchSeq, 0, 1000000) ?? null,
+            firstSeq: events[0].seq,
+            lastSeq: events[events.length - 1].seq,
+            eventCount: events.length,
+            events,
+            validationFlags: flags,
+            receivedAt: new Date(nowMs).toISOString(),
+            receivedAtMs: nowMs
+        };
+
+        if (telemetryBatchesCollection) await telemetryBatchesCollection.insertOne(batch);
+        else global.inMemoryTelemetryBatches.push(batch);
+        await upsertTelemetrySession(identity, session);
+
+        res.json({ success: true, accepted: events.length, flags });
+    } catch (error) {
+        log.error('Telemetry ingestion error:', error);
+        res.status(500).json({ error: 'Failed to store telemetry' });
+    }
+});
 
 // ======================
 // API: Drafts
@@ -1470,6 +1688,86 @@ app.post('/api/instructor/set-instructions', requireInstructor, async (req, res)
     }
 });
 
+
+
+
+// Instructor-only view of deterministic prompt variants for an exam.
+app.get('/api/instructor/prompt-variants', requireInstructor, (req, res) => {
+    const disc = req.query.disc || req.session.user.disc;
+    const spec = INSTRUCTION_VARIANTS[disc];
+    if (!disc || !spec || !Array.isArray(spec.variants)) {
+        return res.status(404).json({ error: 'No prompt variants configured for this discussion' });
+    }
+    res.json({
+        disc,
+        variants: spec.variants.map((variant, index) => ({
+            id: variant.id || String.fromCharCode(65 + index),
+            html: renderInstructionVariant(INSTRUCTIONS[disc], {
+                id: variant.id || String.fromCharCode(65 + index),
+                shortQuestionsHtml: variant.shortQuestionsHtml,
+                longQuestionHtml: variant.longQuestionHtml
+            })
+        }))
+    });
+});
+
+// Instructor-only access to streamed telemetry session summaries. Pass
+// includeEvents=true to include the underlying server-received batches.
+app.get('/api/instructor/telemetry', requireInstructor, async (req, res) => {
+    try {
+        const { authorEmail, authorId, disc, includeEvents } = req.query;
+        if (!authorEmail && !authorId) {
+            return res.status(400).json({ error: 'authorEmail or authorId is required' });
+        }
+        const query = { contextTitle: req.session.user.contextTitle };
+        if (authorEmail) query.userEmail = authorEmail;
+        if (authorId) query.authorId = authorId;
+        const effectiveDisc = disc || req.session.user.disc;
+        if (effectiveDisc) query.disc = effectiveDisc;
+
+        let sessions;
+        if (telemetrySessionsCollection) {
+            sessions = await telemetrySessionsCollection.find(query).sort({ firstReceivedAtMs: 1 }).toArray();
+        } else {
+            sessions = (global.inMemoryTelemetrySessions || [])
+                .filter(row => Object.entries(query).every(([key, value]) => row[key] === value))
+                .sort((a, b) => (a.firstReceivedAtMs || 0) - (b.firstReceivedAtMs || 0));
+        }
+        sessions = sessions.map(session => {
+            const out = { ...session };
+            delete out._id;
+            out.receivedDurationSeconds = out.firstReceivedAtMs && out.lastReceivedAtMs
+                ? Math.round((out.lastReceivedAtMs - out.firstReceivedAtMs) / 1000)
+                : 0;
+            out.clientDurationSeconds = out.firstClientTimestamp && out.lastClientTimestamp
+                ? Math.round((out.lastClientTimestamp - out.firstClientTimestamp) / 1000)
+                : 0;
+            return out;
+        });
+
+        const response = { count: sessions.length, sessions };
+        if (includeEvents === 'true' || includeEvents === '1') {
+            let batches;
+            if (telemetryBatchesCollection) {
+                batches = await telemetryBatchesCollection.find(query).sort({ receivedAtMs: 1, firstSeq: 1 }).limit(1000).toArray();
+            } else {
+                batches = (global.inMemoryTelemetryBatches || [])
+                    .filter(row => Object.entries(query).every(([key, value]) => row[key] === value))
+                    .sort((a, b) => (a.receivedAtMs - b.receivedAtMs) || (a.firstSeq - b.firstSeq))
+                    .slice(0, 1000);
+            }
+            response.batches = batches.map(batch => {
+                const out = { ...batch };
+                delete out._id;
+                return out;
+            });
+        }
+        res.json(response);
+    } catch (error) {
+        log.error('Telemetry lookup error:', error);
+        res.status(500).json({ error: 'Failed to load telemetry' });
+    }
+});
 
 // Instructor-only forensic access to versioned draft snapshots. By default
 // this returns compact metadata; pass includeText=true when a full snapshot

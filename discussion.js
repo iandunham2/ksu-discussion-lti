@@ -52,6 +52,17 @@ class DiscussionBoard {
         this.autosaveDelayMs = 15 * 1000; // save 15s after the last edit
         this.autosaveSweepMs = 30 * 1000; // fallback sweep for missed input events
 
+        this.telemetrySessionId = window.crypto?.randomUUID
+            ? window.crypto.randomUUID()
+            : `telemetry-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        this.telemetrySeq = 0;
+        this.telemetryBatchSeq = 0;
+        this.telemetryQueue = [];
+        this.telemetryFlushInFlight = false;
+        this.telemetryLastTextLength = this.editor ? this.editor.textContent.length : 0;
+        this.telemetryFlushIntervalMs = 5000;
+        this.telemetryBatchSize = 30;
+
         // Typing analytics
         this.keystrokeCounter = 0;
         this.pasteAttempts = 0;
@@ -97,6 +108,7 @@ class DiscussionBoard {
         this.startAutoRefresh();
         this.startKeepAlive();
         this.setupAutosave();
+        this.setupTelemetry();
     }
 
     // ======================
@@ -118,6 +130,7 @@ class DiscussionBoard {
                 this.contextInfo.textContent = this.userInfo.contextTitle || '';
                 this.discussionTitle.textContent = this.userInfo.resourceLinkTitle || 'Discussion Board';
                 this.examMode = this.userInfo.examMode || false;
+                if (!this.examMode) this.telemetryQueue = [];
                 if (this.userInfo.instructions) {
                     const panel = document.getElementById('instructions-panel');
                     if (panel) { panel.innerHTML = this.sanitizeHtml(this.userInfo.instructions); panel.style.display = 'block'; }
@@ -136,6 +149,59 @@ class DiscussionBoard {
             console.error('Error fetching user info:', error);
             this.userInfoDisplay.textContent = 'Authentication error';
             this.submitPostBtn.disabled = true;
+        }
+    }
+
+
+    setupTelemetry() {
+        setInterval(() => this.flushTelemetry(), this.telemetryFlushIntervalMs);
+        window.addEventListener('pagehide', () => this.flushTelemetry({ keepalive: true }));
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') this.flushTelemetry({ keepalive: true });
+        });
+    }
+
+    queueTelemetryEvent(type, data = {}) {
+        if (this.userInfo && !this.examMode) return;
+        const textLength = this.editor ? this.editor.textContent.length : 0;
+        const delta = textLength - this.telemetryLastTextLength;
+        this.telemetryLastTextLength = textLength;
+        this.telemetryQueue.push({
+            seq: ++this.telemetrySeq,
+            type,
+            clientTimestamp: Date.now(),
+            elapsedSeconds: Math.round((Date.now() - this.sessionStartMs) / 1000),
+            textLength,
+            delta,
+            ...data
+        });
+        if (this.telemetryQueue.length >= this.telemetryBatchSize) this.flushTelemetry();
+    }
+
+    async flushTelemetry(options = {}) {
+        if (!this.userInfo || !this.examMode || !this.telemetryQueue.length || this.telemetryFlushInFlight) return;
+        const events = this.telemetryQueue.slice(0, 50);
+        this.telemetryFlushInFlight = true;
+        const payload = JSON.stringify({
+            clientSessionId: this.telemetrySessionId,
+            batchSeq: ++this.telemetryBatchSeq,
+            events
+        });
+        try {
+            const res = await fetch('/api/telemetry/events', {
+                method: 'POST',
+                headers: this.apiHeaders(),
+                body: payload,
+                keepalive: !!options.keepalive
+            });
+            if (res.ok || res.status === 400 || res.status === 429) {
+                this.telemetryQueue.splice(0, events.length);
+            }
+        } catch (e) {
+            // Keep the batch queued for the next flush. Sequence gaps visible
+            // server-side may indicate connectivity loss rather than tampering.
+        } finally {
+            this.telemetryFlushInFlight = false;
         }
     }
 
@@ -288,6 +354,7 @@ class DiscussionBoard {
 
         this.submitPostBtn.disabled = true;
         this.submitPostBtn.textContent = 'Posting...';
+        this.queueTelemetryEvent('submit_attempt');
         this.addTimelineEvent('submitted', `Post submitted (${text.split(/\s+/).length} words)`);
 
         try {
@@ -643,6 +710,7 @@ class DiscussionBoard {
             }
         }
         this.typingAnalytics.lastKeystrokeTime = now;
+        this.queueTelemetryEvent('input', { inputType, dataLength: data.length });
         this.updateStats();
         this.refreshSubmitState();
 
@@ -816,12 +884,14 @@ class DiscussionBoard {
         window.addEventListener('blur', () => {
             this.lastKnownLengthAtBlur = this.editor.textContent.length;
             this.typingAnalytics.focusChanges.push({ type: 'blur', source: 'window', timestamp: Date.now(), textLength: this.editor.textContent.length });
+            this.queueTelemetryEvent('window_blur', { source: 'window' });
         });
 
         window.addEventListener('focus', () => {
             const now = Date.now();
             const textLen = this.editor.textContent.length;
             const growth = textLen - this.lastKnownLengthAtBlur;
+            this.queueTelemetryEvent('window_focus', { source: 'window', growth });
             this.typingAnalytics.focusChanges.push({ type: 'focus', source: 'window', timestamp: now, textLength: textLen, textGrowthAfterReturn: growth });
             if (growth > 20) {
                 this.typingAnalytics.suspiciousPatterns.push({ type: 'text_growth_on_refocus', timestamp: now, growth });
@@ -903,6 +973,7 @@ class DiscussionBoard {
             }
 
             this.typingAnalytics.wpmSamples.push({ timestamp: Date.now(), wordCount, overallWpm: Math.round(overallWpm), incrementalWpm: Math.round(incrementalWpm) });
+            this.queueTelemetryEvent('wpm_sample', { wordCount, overallWpm: Math.round(overallWpm), incrementalWpm: Math.round(incrementalWpm) });
 
             if (samples.length >= 3 && wordCount > 30) {
                 const prevWpms = samples.slice(-5).map(s => s.incrementalWpm).filter(w => w > 0);
@@ -920,6 +991,7 @@ class DiscussionBoard {
     // ======================
 
     addTimelineEvent(type, description, data = {}) {
+        this.queueTelemetryEvent(type, data);
         this.typingAnalytics.sessionTimeline.push({
             type, description,
             timestamp: Date.now(),
@@ -1035,6 +1107,7 @@ class DiscussionBoard {
                 const scratchPad = document.getElementById('scratch-pad');
                 if (scratchPad && data.scratchPad) scratchPad.innerHTML = data.scratchPad;
                 if (this.pasteField && data.pasted) this.pasteField.innerHTML = data.pasted;
+                this.queueTelemetryEvent('draft_restored', { source: 'autosave' });
                 this.allowedSnapshot = this.editor.innerHTML;
                 this.lastKnownLength = this.editor.textContent.length;
                 this.lastKnownLengthAtBlur = this.editor.textContent.length;

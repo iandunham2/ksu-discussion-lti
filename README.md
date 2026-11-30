@@ -65,6 +65,8 @@ The same package can run as an **isolated, AI-monitored exam tool** by launching
 - Students see **only their own submission**; other students' responses are hidden.
 - Paste protection, typing analytics, AI detection, and instructor grade passback all work the same way.
 - Exam deployments retain bounded, versioned draft snapshots so instructors can review the writing process and recover unsubmitted work. Snapshots are exam-only, deduplicated, throttled, and capped per student to control storage growth.
+- Exams can use deterministic per-student prompt variants loaded from `instructionVariants` in `exams.json`; the assigned variant is computed server-side from the stable user identity and stored on the submission.
+- Exam deployments accept streamed client telemetry batches, validate sequence/timestamp structure server-side, and expose session summaries through the instructor API. Telemetry is corroborating evidence, not proof.
 - To run a dedicated exam deployment alongside the discussion deployment, use `exam-server.js` (or the `ksu-exam-lti` package in `windsurf-discussion-merge`).
 
 ```bash
@@ -251,6 +253,9 @@ LTI_FRAME_ANCESTORS=https://kennesaw.view.usg.edu,https://*.view.usg.edu
 - `POST /api/instructor/discussion-label` — Rename a discussion link and/or update its instructions (instructor only)
 - `POST /api/instructor/set-instructions` — Pre-populate instructions before any posts exist (instructor only)
 - `GET /api/instructor/draft-snapshots?authorEmail=...&disc=...` — Get versioned exam draft snapshots for one student (instructor only). Returns metadata and text previews by default; add `includeText=true` for full snapshot bodies.
+- `GET /api/instructor/telemetry?authorEmail=...&disc=...` — Get streamed telemetry session summaries for one student (instructor only). Add `includeEvents=true` to include server-received event batches.
+- `GET /api/instructor/prompt-variants?disc=...` — Render the configured deterministic prompt variants for an exam (instructor only).
+- `POST /api/telemetry/events` — Accept a batch of client telemetry events on exam deployments (student session required).
 
 
 ### Exam draft-snapshot API
@@ -268,6 +273,13 @@ GET /api/instructor/draft-snapshots?authorEmail=student%40kennesaw.edu&disc=4424
 ```
 
 Each snapshot includes `sequence`, `source` (`manual`, `autosave`, `beacon`, or `submission`), server timestamp, word/character counts, content hash, and bounded client-reported keystroke summary fields. Treat client-reported metadata as corroborating evidence rather than proof.
+
+
+### Streamed telemetry and prompt variants
+
+Exam clients batch non-content telemetry events such as input timing, text-length deltas, focus transitions, paste-block events, WPM samples, and submission lifecycle events. Batches are sent to `POST /api/telemetry/events` with a client session id and monotonic sequence numbers. The server validates event shape and ordering, timestamps batches on receipt, stores them in `telemetryBatches`, and maintains per-session summaries in `telemetrySessions`. Because all client telemetry can theoretically be fabricated, use it as corroborating process evidence rather than proof.
+
+`instructionVariants` in `exams.json` can define variant-specific short- and long-question HTML for placeholders in the base instructions. The server chooses the variant deterministically from the student identity and exam key, returns the rendered instructions from `/api/user`, and stores `promptVariant` on each submission.
 
 ### Other Endpoints
 

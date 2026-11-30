@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const configPath = process.env.DISCUSSIONS_CONFIG_PATH || path.resolve(__dirname, 'discussions.json');
 
@@ -22,6 +23,7 @@ try {
 const TOPIC_ID_TO_DISC = config.topicIdToDisc || {};
 const TITLE_TO_DISC = config.titleToDisc || {};
 const INSTRUCTIONS = config.instructions || {};
+const INSTRUCTION_VARIANTS = config.instructionVariants || {};
 const INITIAL_POST_DUE = config.initialPostDue || {};
 const INITIAL_POST_DUE_OVERRIDES = config.initialPostDueOverrides || {};
 const BLOCKED_PREFIXES = Array.isArray(config.blockedDiscPrefixes) ? config.blockedDiscPrefixes : ['3340-'];
@@ -70,9 +72,42 @@ function discFromTitle(title) {
     return disc;
 }
 
-function getInstructions(disc) {
+function getPromptVariant(disc, user) {
     if (!disc) return null;
-    return INSTRUCTIONS[disc] || null;
+    const spec = INSTRUCTION_VARIANTS[disc];
+    const variants = Array.isArray(spec?.variants) ? spec.variants : [];
+    if (!variants.length) return null;
+
+    const stableUserKey = String(user?.id || user?.email || 'default').toLowerCase();
+    const hash = crypto.createHash('sha256').update(`${disc}:${stableUserKey}`).digest();
+    const index = hash.readUInt32BE(0) % variants.length;
+    const variant = variants[index];
+    return {
+        id: variant.id || String.fromCharCode(65 + index),
+        index,
+        shortQuestionsHtml: variant.shortQuestionsHtml || '',
+        longQuestionHtml: variant.longQuestionHtml || ''
+    };
+}
+
+function renderInstructionVariant(html, variant) {
+    if (!html) return html;
+    if (!variant) {
+        return html
+            .replaceAll('{{PROMPT_VARIANT}}', '')
+            .replaceAll('{{SHORT_QUESTIONS}}', '')
+            .replaceAll('{{LONG_QUESTION}}', '');
+    }
+    return html
+        .replaceAll('{{PROMPT_VARIANT}}', variant.id || '')
+        .replaceAll('{{SHORT_QUESTIONS}}', variant.shortQuestionsHtml || '')
+        .replaceAll('{{LONG_QUESTION}}', variant.longQuestionHtml || '');
+}
+
+function getInstructions(disc, user) {
+    if (!disc) return null;
+    const html = INSTRUCTIONS[disc] || null;
+    return renderInstructionVariant(html, getPromptVariant(disc, user));
 }
 
 function getInitialPostDue(disc, userId) {
@@ -125,6 +160,7 @@ module.exports = {
     TOPIC_ID_TO_DISC,
     TITLE_TO_DISC,
     INSTRUCTIONS,
+    INSTRUCTION_VARIANTS,
     INITIAL_POST_DUE,
     INITIAL_POST_DUE_OVERRIDES,
     CORRECT_3300_INSTRUCTIONS: INSTRUCTIONS,
@@ -133,6 +169,8 @@ module.exports = {
     resolveDisc,
     discFromTitle,
     getInstructions,
+    getPromptVariant,
+    renderInstructionVariant,
     getInitialPostDue,
     getAllInstructions,
     getDiscLabel,
