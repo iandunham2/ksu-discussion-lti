@@ -14,6 +14,7 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const crypto = require('crypto');
 const path = require('path');
+const fs = require('fs');
 const { MongoClient, ObjectId } = require('mongodb');
 const lti = require('ims-lti');
 const {
@@ -113,7 +114,7 @@ function sanitizePastedHtml(raw) {
 // DATABASE SETUP
 // ======================
 
-let db, postsCollection, draftsCollection, draftSnapshotsCollection, telemetryBatchesCollection, telemetrySessionsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
+let db, postsCollection, draftsCollection, draftSnapshotsCollection, quizAttemptsCollection, telemetryBatchesCollection, telemetrySessionsCollection, outcomesCollection, discussionLabelsCollection, discMappingsCollection, passbackLogCollection;
 const mongoClient = new MongoClient(config.mongodb.uri, {
     serverSelectionTimeoutMS: 5000,
     connectTimeoutMS: 5000
@@ -126,6 +127,7 @@ async function connectDatabase() {
         postsCollection = db.collection('posts');
         draftsCollection = db.collection('drafts');
         draftSnapshotsCollection = db.collection('draftSnapshots');
+        quizAttemptsCollection = db.collection('quizAttempts');
         telemetryBatchesCollection = db.collection('telemetryBatches');
         telemetrySessionsCollection = db.collection('telemetrySessions');
         outcomesCollection = db.collection('outcomes');
@@ -140,6 +142,7 @@ async function connectDatabase() {
         await draftsCollection.createIndex({ userEmail: 1, resourceLinkId: 1 }, { unique: true });
         await draftSnapshotsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, savedAtMs: -1 });
         await draftSnapshotsCollection.createIndex({ contextTitle: 1, disc: 1, authorId: 1, savedAtMs: -1 });
+        await quizAttemptsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1 }, { unique: true });
         await telemetryBatchesCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, clientSessionId: 1, firstSeq: 1 });
         await telemetrySessionsCollection.createIndex({ userEmail: 1, resourceLinkId: 1, disc: 1, clientSessionId: 1 }, { unique: true });
         await outcomesCollection.createIndex({ userId: 1, resourceLinkId: 1 }, { unique: true });
@@ -156,6 +159,7 @@ async function connectDatabase() {
         global.inMemoryPosts = [];
         global.inMemoryDrafts = {};
         global.inMemoryDraftSnapshots = [];
+        global.inMemoryQuizAttempts = [];
         global.inMemoryTelemetryBatches = [];
         global.inMemoryTelemetrySessions = [];
     }
@@ -726,7 +730,8 @@ app.get('/api/user', requireAuth, async (req, res) => {
         instructions,
         initialPostDue: getInitialPostDue(discKey, req.session.user.id),
         examMode: EXAM_MODE,
-        promptVariant: getPromptVariant(discKey, req.session.user)?.id || null
+        promptVariant: getPromptVariant(discKey, req.session.user)?.id || null,
+        quizMode: EXAM_MODE && discKey === '4424-final'
     });
 });
 
@@ -840,6 +845,9 @@ app.get('/api/posts', requireAuth, async (req, res) => {
 
 app.post('/api/posts', requireAuth, apiLimiter, async (req, res) => {
     try {
+        if (EXAM_MODE && req.session.user.disc === '4424-final') {
+            return res.status(400).json({ error: 'This final uses the timed quiz interface' });
+        }
         const { text, pasted, parentId, typingAnalytics, sessionTimeline } = req.body;
 
         if (!text || typeof text !== 'string' || text.trim().length < 10) {
@@ -1767,6 +1775,183 @@ app.get('/api/instructor/telemetry', requireInstructor, async (req, res) => {
         log.error('Telemetry lookup error:', error);
         res.status(500).json({ error: 'Failed to load telemetry' });
     }
+});
+
+
+// ======================
+// TIMED FINAL QUIZ
+// ======================
+
+const FINAL_QUIZ_PATH = process.env.FINAL_EXAM_QUESTIONS_PATH || path.join(__dirname, 'final-exam-questions.json');
+const FINAL_QUIZ = JSON.parse(fs.readFileSync(FINAL_QUIZ_PATH, 'utf8'));
+const QUIZ_DISC = '4424-final';
+const quizQuestionMap = new Map(FINAL_QUIZ.questions.map(q => [q.id, q]));
+
+function quizEnabled(user) { return EXAM_MODE && user?.disc === QUIZ_DISC; }
+function quizQuery(user) { return { userEmail: user.email, resourceLinkId: user.resourceLinkId, disc: QUIZ_DISC }; }
+function seededShuffle(items, seedText) {
+    const arr = [...items];
+    let seed = crypto.createHash('sha256').update(seedText).digest().readUInt32BE(0) || 1;
+    const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+async function findQuizAttempt(user) {
+    const q = quizQuery(user);
+    if (quizAttemptsCollection) return quizAttemptsCollection.findOne(q);
+    return (global.inMemoryQuizAttempts || []).find(a => Object.entries(q).every(([k,v]) => a[k]===v)) || null;
+}
+async function saveQuizAttempt(attempt) {
+    const q = { userEmail: attempt.userEmail, resourceLinkId: attempt.resourceLinkId, disc: attempt.disc };
+    const clean = { ...attempt }; delete clean._id;
+    if (quizAttemptsCollection) await quizAttemptsCollection.updateOne(q, { $set: clean }, { upsert: true });
+    else {
+        global.inMemoryQuizAttempts = (global.inMemoryQuizAttempts || []).filter(a => !Object.entries(q).every(([k,v]) => a[k]===v));
+        global.inMemoryQuizAttempts.push(clean);
+    }
+}
+function currentQuizQuestion(attempt) {
+    return quizQuestionMap.get(attempt.questionOrder[attempt.currentIndex]) || null;
+}
+function expireQuizAttempt(attempt, nowMs = Date.now()) {
+    let changed = false;
+    while (attempt.status === 'in_progress' && nowMs > attempt.questionDeadlineAtMs) {
+        const q = currentQuizQuestion(attempt);
+        if (!q) break;
+        attempt.answers.push({ questionId: q.id, type: q.type, timedOut: true, answeredAtMs: attempt.questionDeadlineAtMs, selectedIndex: null, text: '', correct: false, pointsAwarded: 0 });
+        attempt.currentIndex += 1; changed = true;
+        if (attempt.currentIndex >= attempt.questionOrder.length) {
+            attempt.status = 'completed'; attempt.completedAt = new Date(nowMs).toISOString(); attempt.completedAtMs = nowMs;
+        } else {
+            attempt.questionStartedAtMs = attempt.questionDeadlineAtMs;
+            attempt.questionDeadlineAtMs = attempt.questionStartedAtMs + FINAL_QUIZ.questionSeconds * 1000;
+        }
+    }
+    if (changed) recalcQuizScore(attempt);
+    return changed;
+}
+function recalcQuizScore(attempt) {
+    attempt.mcScore = attempt.answers.filter(a => a.type === 'mc' && a.correct).length;
+    attempt.mcTotal = FINAL_QUIZ.questions.filter(q => q.type === 'mc').length;
+    attempt.shortTotal = FINAL_QUIZ.questions.filter(q => q.type === 'short').length;
+    attempt.shortScore = Object.values(attempt.shortScores || {}).reduce((a,b) => a + Number(b || 0), 0);
+}
+function publicQuizState(attempt) {
+    const base = { enabled: true, questionCount: FINAL_QUIZ.questions.length, questionSeconds: FINAL_QUIZ.questionSeconds, serverNowMs: Date.now() };
+    if (!attempt) return { ...base, status: 'not_started' };
+    expireQuizAttempt(attempt);
+    if (attempt.status === 'completed') {
+        recalcQuizScore(attempt);
+        return { ...base, status: 'completed', answeredCount: attempt.answers.length, mcScore: attempt.mcScore, mcTotal: attempt.mcTotal, shortTotal: attempt.shortTotal, completedAt: attempt.completedAt };
+    }
+    const q = currentQuizQuestion(attempt);
+    const order = attempt.optionOrders[q.id] || q.options?.map((_,i)=>i) || [];
+    return { ...base, status: 'in_progress', currentIndex: attempt.currentIndex, answeredCount: attempt.answers.length,
+        deadlineAtMs: attempt.questionDeadlineAtMs, startedAtMs: attempt.questionStartedAtMs,
+        question: { id: q.id, type: q.type, topic: q.topic, prompt: q.prompt, options: q.options ? order.map(i => q.options[i]) : undefined, maxChars: q.maxChars } };
+}
+function quizIdentity(user) {
+    return { userEmail: user.email, authorId: user.id, authorName: user.name, contextId: user.contextId, contextTitle: user.contextTitle, resourceLinkId: user.resourceLinkId, resourceLinkTitle: user.resourceLinkTitle, disc: QUIZ_DISC };
+}
+app.get('/api/quiz/state', requireAuth, async (req,res) => {
+    if (!quizEnabled(req.session.user)) return res.status(404).json({ error: 'Quiz mode is not enabled for this launch' });
+    const attempt = await findQuizAttempt(req.session.user);
+    if (attempt && expireQuizAttempt(attempt)) await saveQuizAttempt(attempt);
+    res.json(publicQuizState(attempt));
+});
+app.post('/api/quiz/start', requireAuth, apiLimiter, async (req,res) => {
+    if (!quizEnabled(req.session.user)) return res.status(404).json({ error: 'Quiz mode is not enabled for this launch' });
+    const due = getInitialPostDue(req.session.user.disc, req.session.user.id);
+    if (due && new Date() > new Date(due)) return res.status(403).json({ error: 'The final exam deadline has passed' });
+    let attempt = await findQuizAttempt(req.session.user);
+    if (!attempt) {
+        const now = Date.now(); const seed = `${req.session.user.id}:${req.session.user.email}:${QUIZ_DISC}`;
+        const order = seededShuffle(FINAL_QUIZ.questions.map(q=>q.id), seed+':questions');
+        const optionOrders = {};
+        for (const q of FINAL_QUIZ.questions.filter(q=>q.type==='mc')) optionOrders[q.id]=seededShuffle(q.options.map((_,i)=>i), seed+':options:'+q.id);
+        attempt = { ...quizIdentity(req.session.user), status:'in_progress', questionOrder:order, optionOrders, currentIndex:0, answers:[], shortScores:{}, startedAt:new Date(now).toISOString(), startedAtMs:now, questionStartedAtMs:now, questionDeadlineAtMs:now+FINAL_QUIZ.questionSeconds*1000 };
+        await saveQuizAttempt(attempt);
+    }
+    res.json(publicQuizState(attempt));
+});
+app.post('/api/quiz/answer', requireAuth, apiLimiter, async (req,res) => {
+    if (!quizEnabled(req.session.user)) return res.status(404).json({ error: 'Quiz mode is not enabled for this launch' });
+    const attempt = await findQuizAttempt(req.session.user);
+    if (!attempt) return res.status(400).json({ error: 'Quiz attempt has not started' });
+    if (expireQuizAttempt(attempt)) { await saveQuizAttempt(attempt); return res.json(publicQuizState(attempt)); }
+    if (attempt.status !== 'in_progress') return res.json(publicQuizState(attempt));
+    const q = currentQuizQuestion(attempt);
+    if (req.body.questionId !== q.id) return res.status(409).json({ error: 'Question is no longer active', state: publicQuizState(attempt) });
+    const now = Date.now();
+    const answer = { questionId:q.id, type:q.type, answeredAtMs:now, timedOut:false };
+    if (q.type === 'mc') {
+        const selected = Number(req.body.selectedIndex);
+        if (!Number.isInteger(selected) || selected < 0 || selected >= q.options.length) return res.status(400).json({ error: 'valid selectedIndex is required' });
+        const originalIndex = (attempt.optionOrders[q.id] || q.options.map((_,i)=>i))[selected];
+        answer.selectedIndex = originalIndex;
+        answer.correct = originalIndex === q.correctIndex;
+        answer.pointsAwarded = answer.correct ? q.points : 0;
+    } else {
+        answer.text = String(req.body.text || '').slice(0, q.maxChars || 1200);
+        answer.correct = false; answer.pointsAwarded = 0;
+    }
+    attempt.answers.push(answer); attempt.currentIndex += 1;
+    if (attempt.currentIndex >= attempt.questionOrder.length) { attempt.status='completed'; attempt.completedAt=new Date(now).toISOString(); attempt.completedAtMs=now; }
+    else { attempt.questionStartedAtMs=now; attempt.questionDeadlineAtMs=now+FINAL_QUIZ.questionSeconds*1000; }
+    recalcQuizScore(attempt); await saveQuizAttempt(attempt);
+    res.json(publicQuizState(attempt));
+});
+
+// Instructor-only quiz attempt review. authorEmail returns full answers; otherwise summaries.
+app.get('/api/instructor/quiz-attempts', requireInstructor, async (req,res) => {
+    const query = { contextTitle: req.session.user.contextTitle, disc: req.query.disc || QUIZ_DISC };
+    if (req.query.authorEmail) query.userEmail = req.query.authorEmail;
+    let rows;
+    if (quizAttemptsCollection) rows = await quizAttemptsCollection.find(query).sort({ startedAtMs:1 }).toArray();
+    else rows = (global.inMemoryQuizAttempts || []).filter(a => Object.entries(query).every(([k,v]) => a[k]===v));
+    rows = rows.map(a => {
+        const x={...a}; delete x._id;
+        if (!req.query.authorEmail) { delete x.answers; delete x.optionOrders; delete x.questionOrder; }
+        else x.answers = (x.answers || []).map(answer => {
+            const q = quizQuestionMap.get(answer.questionId) || {};
+            return { ...answer, prompt:q.prompt, topic:q.topic, correctIndex:q.correctIndex, correctOption:q.options?.[q.correctIndex], selectedOption:q.options?.[answer.selectedIndex], expectedPoints:q.expectedPoints };
+        });
+        return x;
+    });
+    res.json({ count: rows.length, attempts: rows });
+});
+
+
+// Instructor-only short-answer scoring. scores is a map of short-answer
+// question ids to points (0-1 each). This stores a final percent for review;
+// the existing /api/instructor/grade endpoint can pass that score to D2L.
+app.post('/api/instructor/quiz-score', requireInstructor, async (req,res) => {
+    try {
+        const { authorEmail, disc = QUIZ_DISC, scores } = req.body || {};
+        if (!authorEmail || !scores || typeof scores !== 'object') return res.status(400).json({ error: 'authorEmail and scores are required' });
+        const query = { contextTitle: req.session.user.contextTitle, userEmail: authorEmail, disc };
+        let attempt;
+        if (quizAttemptsCollection) attempt = await quizAttemptsCollection.findOne(query);
+        else attempt = (global.inMemoryQuizAttempts || []).find(a => Object.entries(query).every(([k,v]) => a[k]===v));
+        if (!attempt) return res.status(404).json({ error: 'Quiz attempt not found' });
+        attempt.shortScores = attempt.shortScores || {};
+        for (const [qid, value] of Object.entries(scores)) {
+            const q = quizQuestionMap.get(qid);
+            if (!q || q.type !== 'short') return res.status(400).json({ error: `Unknown short-answer question: ${qid}` });
+            const n = Number(value);
+            if (!Number.isFinite(n) || n < 0 || n > q.points) return res.status(400).json({ error: `Score for ${qid} must be 0-${q.points}` });
+            attempt.shortScores[qid] = n;
+        }
+        recalcQuizScore(attempt);
+        attempt.finalPercent = Math.round(((attempt.mcScore + attempt.shortScore) / FINAL_QUIZ.questions.length) * 10000) / 100;
+        attempt.shortGradedAt = new Date().toISOString();
+        attempt.shortGradedBy = req.session.user.name;
+        await saveQuizAttempt(attempt);
+        res.json({ success:true, mcScore:attempt.mcScore, mcTotal:attempt.mcTotal, shortScore:attempt.shortScore, shortTotal:attempt.shortTotal, finalPercent:attempt.finalPercent });
+    } catch (e) { log.error('Quiz scoring error:', e); res.status(500).json({ error: 'Failed to score quiz' }); }
 });
 
 // Instructor-only forensic access to versioned draft snapshots. By default

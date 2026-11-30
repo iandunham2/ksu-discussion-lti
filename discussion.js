@@ -138,8 +138,8 @@ class DiscussionBoard {
                 this.initialPostDue = this.userInfo.initialPostDue || null;
                 this.renderInitialPostDueBanner();
                 this.refreshSubmitState();
-                this.loadPosts();
-                this.loadDraft();
+                if (this.userInfo.quizMode) this.setupQuizMode();
+                else { this.loadPosts(); this.loadDraft(); }
                 this.pingKeepAlive();
             } else {
                 this.userInfoDisplay.innerHTML = '<span style="color:#FFC72C;">Please launch from D2L</span>';
@@ -203,6 +203,114 @@ class DiscussionBoard {
         } finally {
             this.telemetryFlushInFlight = false;
         }
+    }
+
+
+    // ======================
+    // TIMED QUIZ MODE
+    // ======================
+
+    setupQuizMode() {
+        const compose = document.getElementById('compose-section');
+        const area = compose.querySelector('.compose-area');
+        if (area) area.style.display = 'none';
+        const scratch = document.querySelector('.scratch-pad-panel');
+        const thread = document.querySelector('.thread-section');
+        if (scratch) scratch.style.display = 'none';
+        if (thread) thread.style.display = 'none';
+        this.composeHeading.textContent = 'Timed Final Exam';
+        this.quizContainer = document.createElement('div');
+        this.quizContainer.id = 'quiz-container';
+        compose.appendChild(this.quizContainer);
+        this.refreshQuizState();
+    }
+
+    async quizFetch(path, body) {
+        const opts = { headers: this.apiHeaders() };
+        if (body !== undefined) { opts.method = 'POST'; opts.body = JSON.stringify(body); }
+        const res = await fetch(path, opts);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok && data.state) return data.state;
+        if (!res.ok) throw new Error(data.error || `Quiz request failed (${res.status})`);
+        return data;
+    }
+
+    async refreshQuizState() {
+        try { this.renderQuizState(await this.quizFetch('/api/quiz/state')); }
+        catch (e) { this.quizContainer.innerHTML = `<p class="error-message">${this.escapeHtml(e.message)}</p>`; }
+    }
+
+    renderQuizState(state) {
+        if (!this.quizContainer) return;
+        clearInterval(this.quizTimer);
+        this.quizState = state;
+        this.serverOffsetMs = state.serverNowMs ? state.serverNowMs - Date.now() : 0;
+        if (state.status === 'not_started') {
+            this.quizContainer.innerHTML = `<div style="padding:20px;border:1px solid #ddd;border-radius:8px;background:#fff;">
+                <h3>Ready to begin?</h3>
+                <p>This exam has <strong>${state.questionCount} questions</strong>: 40 multiple choice and 10 short answer. Each question has a hard <strong>${state.questionSeconds}-second</strong> time limit.</p>
+                <p><strong>Once you begin, the timer does not pause.</strong> You cannot return to previous questions. unanswered questions are scored as zero when time expires.</p>
+                <button id="start-quiz-btn" class="primary-btn">Start final exam</button>
+            </div>`;
+            this.quizContainer.querySelector('#start-quiz-btn').onclick = async () => this.renderQuizState(await this.quizFetch('/api/quiz/start', {}));
+            return;
+        }
+        if (state.status === 'completed') {
+            this.quizContainer.innerHTML = `<div style="padding:20px;border:1px solid #ddd;border-radius:8px;background:#fff;">
+                <h3>Exam submitted</h3>
+                <p>Your timed final exam is complete.</p>
+                <p>Multiple-choice score: <strong>${state.mcScore}/${state.mcTotal}</strong>. Short-answer responses will be reviewed by the instructor.</p>
+            </div>`;
+            return;
+        }
+        const q = state.question;
+        const inputHtml = q.type === 'mc'
+            ? q.options.map((opt,i)=>`<label style="display:block;padding:10px;margin:8px 0;border:1px solid #ddd;border-radius:6px;cursor:pointer;"><input type="radio" name="quiz-option" value="${i}" style="margin-right:8px;"> ${this.escapeHtml(opt)}</label>`).join('')
+            : `<textarea id="quiz-short-answer" rows="7" maxlength="${q.maxChars || 1200}" style="width:100%;box-sizing:border-box;padding:10px;" placeholder="Write 3–5 concise sentences..."></textarea>`;
+        this.quizContainer.innerHTML = `<div style="padding:20px;border:1px solid #ddd;border-radius:8px;background:#fff;">
+            <div style="display:flex;justify-content:space-between;gap:20px;margin-bottom:12px;"><strong>Question ${state.currentIndex + 1} of ${state.questionCount}</strong><strong id="quiz-countdown" style="color:#BB0000;font-size:1.25em;"></strong></div>
+            <div style="color:#666;margin-bottom:6px;">${this.escapeHtml(q.topic)} · ${q.type === 'mc' ? 'Multiple choice' : 'Short answer'}</div>
+            <h3 style="line-height:1.4;">${this.escapeHtml(q.prompt)}</h3>
+            ${inputHtml}
+            <button id="quiz-submit-btn" class="primary-btn" style="margin-top:14px;">Submit answer</button>
+            <p style="color:#666;font-size:.9em;">You cannot return to this question after submitting or when time expires.</p>
+        </div>`;
+        const textarea = this.quizContainer.querySelector('#quiz-short-answer');
+        if (textarea) textarea.addEventListener('paste', e => e.preventDefault());
+        this.quizContainer.querySelector('#quiz-submit-btn').onclick = () => this.submitQuizAnswer();
+        this.quizTimer = setInterval(() => this.updateQuizCountdown(state), 200);
+        this.updateQuizCountdown(state);
+    }
+
+    updateQuizCountdown(state) {
+        const el = this.quizContainer?.querySelector('#quiz-countdown');
+        if (!el || this.quizExpired) return;
+        const remaining = Math.max(0, state.deadlineAtMs - (Date.now() + this.serverOffsetMs));
+        el.textContent = `${Math.ceil(remaining / 1000)}s`;
+        if (remaining <= 0 && !this.quizExpired) {
+            this.quizExpired = true;
+            this.submitQuizAnswer(true);
+        }
+    }
+
+    async submitQuizAnswer(expired = false) {
+        const state = this.quizState;
+        if (!state?.question) return;
+        const q = state.question;
+        const body = { questionId: q.id };
+        if (!expired) {
+            if (q.type === 'mc') {
+                const selected = this.quizContainer.querySelector('input[name="quiz-option"]:checked');
+                if (!selected) { alert('Choose an answer before submitting.'); return; }
+                body.selectedIndex = Number(selected.value);
+            } else {
+                body.text = this.quizContainer.querySelector('#quiz-short-answer')?.value || '';
+            }
+        }
+        clearInterval(this.quizTimer);
+        this.quizExpired = false;
+        try { this.renderQuizState(await this.quizFetch('/api/quiz/answer', body)); }
+        catch (e) { alert(e.message); this.refreshQuizState(); }
     }
 
     // ======================

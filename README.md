@@ -254,7 +254,10 @@ LTI_FRAME_ANCESTORS=https://kennesaw.view.usg.edu,https://*.view.usg.edu
 - `POST /api/instructor/set-instructions` — Pre-populate instructions before any posts exist (instructor only)
 - `GET /api/instructor/draft-snapshots?authorEmail=...&disc=...` — Get versioned exam draft snapshots for one student (instructor only). Returns metadata and text previews by default; add `includeText=true` for full snapshot bodies.
 - `GET /api/instructor/telemetry?authorEmail=...&disc=...` — Get streamed telemetry session summaries for one student (instructor only). Add `includeEvents=true` to include server-received event batches.
-- `GET /api/instructor/prompt-variants?disc=...` — Render the configured deterministic prompt variants for an exam (instructor only).
+- `GET /api/instructor/prompt-variants?disc=...` — Render configured deterministic prompt variants when an exam uses them (instructor only).
+- `GET /api/quiz/state`, `POST /api/quiz/start`, `POST /api/quiz/answer` — Timed quiz-mode final exam flow for the configured final exam.
+- `GET /api/instructor/quiz-attempts?authorEmail=...&disc=...` — Review quiz attempts, answers, correct options, and short-answer rubrics (instructor only).
+- `POST /api/instructor/quiz-score` — Record short-answer scores and compute the final quiz percentage (instructor only).
 - `POST /api/telemetry/events` — Accept a batch of client telemetry events on exam deployments (student session required).
 
 
@@ -280,6 +283,11 @@ Each snapshot includes `sequence`, `source` (`manual`, `autosave`, `beacon`, or 
 Exam clients batch non-content telemetry events such as input timing, text-length deltas, focus transitions, paste-block events, WPM samples, and submission lifecycle events. Batches are sent to `POST /api/telemetry/events` with a client session id and monotonic sequence numbers. The server validates event shape and ordering, timestamps batches on receipt, stores them in `telemetryBatches`, and maintains per-session summaries in `telemetrySessions`. Because all client telemetry can theoretically be fabricated, use it as corroborating process evidence rather than proof.
 
 `instructionVariants` in `exams.json` can define variant-specific short- and long-question HTML for placeholders in the base instructions. The server chooses the variant deterministically from the student identity and exam key, returns the rendered instructions from `/api/user`, and stores `promptVariant` on each submission.
+
+
+### Timed quiz-mode final exams
+
+When the final exam disc is launched on an exam deployment, the essay composer is replaced by a server-controlled timed quiz. The configured final currently has 40 multiple-choice questions and 10 short-answer questions. The server stores attempts in `quizAttempts`, randomizes question and option order deterministically per student, exposes only the active question, enforces a hard 60-second per-question deadline using server time, prevents backward movement, and automatically expires unanswered questions even if the student closes the browser. Correct answers are not sent to the client. Multiple-choice responses are scored server-side; short answers are stored for instructor review through the API.
 
 ### Other Endpoints
 
