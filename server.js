@@ -211,7 +211,11 @@ morgan.token('redacted-url', (req) => {
     return url.replace(/([?&](?:lti_token|token|secret|password)=)[^&]+/gi, '$1...REDACTED');
 });
 app.use(morgan(':method :redacted-url :status :res[content-length] - :response-time ms'));
-app.use(cors(corsOptions));
+const corsMiddleware = cors(corsOptions);
+app.use((req, res, next) => {
+    if (req.path === '/lti/launch') return next();
+    return corsMiddleware(req, res, next);
+});
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
